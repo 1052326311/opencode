@@ -932,44 +932,58 @@ export const layer = (options?: Options) =>
 
       let booted = false
       const overrides = new Map<ServerName, Mcp.ServerConfig | false>()
+      // Explicit mutations must join their name even when another reconcile already applied its config.
+      const requested = new Set<ServerName>()
       const reconcileLock = Semaphore.makeUnsafe(1)
-      const reconcile = Effect.fnUntraced(function* () {
-        const servers = state.get().servers
-        if (!booted) {
-          booted = true
-          const started = yield* Clock.currentTimeMillis
-          for (const [name, server] of servers) {
-            entries.set(name, makeEntry(name, server, started))
-          }
-          yield* Effect.forEach(entries, ([name, entry]) => register(name, entry), { discard: true })
-
-          // Initial connections stay asynchronous so one slow server does not block Location startup.
-          for (const [name, entry] of entries) {
-            if (entry.config.disabled) {
-              entry.status = { status: "disabled" }
-              entry.startup.openUnsafe()
-              yield* bus.publish(McpEvent.StatusChanged, { server: name })
-              continue
+      const reconcile = Effect.fnUntraced(function* (mutations: ReadonlySet<ServerName>) {
+        const names = yield* Effect.gen(function* () {
+          const servers = state.get().servers
+          if (!booted) {
+            booted = true
+            const started = yield* Clock.currentTimeMillis
+            for (const [name, server] of servers) {
+              entries.set(name, makeEntry(name, server, started))
             }
-            fork(
-              Effect.gen(function* () {
-                // connect() or disconnect() may have settled the server while this startup waited to run.
-                if (entry.status.status !== "pending") return yield* entry.startup.open
-                yield* entry.connection.start
-              }).pipe(locks.withLock(name)),
-            )
-          }
-          return
-        }
+            yield* Effect.forEach(entries, ([name, entry]) => register(name, entry), { discard: true })
 
-        for (const [name, entry] of entries) {
-          const updated = servers.get(name)
-          if (isDeepStrictEqual(entry.config, updated)) continue
-          yield* (updated ? replaceServer(name, updated) : removeServer(name, entry)).pipe(locks.withLock(name))
-        }
-        for (const [name, updated] of servers) {
-          if (!entries.has(name)) yield* replaceServer(name, updated).pipe(locks.withLock(name))
-        }
+            // Initial connections stay asynchronous so one slow server does not block Location startup.
+            for (const [name, entry] of entries) {
+              if (entry.config.disabled) {
+                entry.status = { status: "disabled" }
+                entry.startup.openUnsafe()
+                yield* bus.publish(McpEvent.StatusChanged, { server: name })
+                continue
+              }
+              fork(
+                Effect.gen(function* () {
+                  // connect() or disconnect() may have settled the server while this startup waited to run.
+                  if (entry.status.status !== "pending") return yield* entry.startup.open
+                  yield* entry.connection.start
+                }).pipe(locks.withLock(name)),
+              )
+            }
+            return [...mutations]
+          }
+
+          return [...new Set([...mutations, ...entries.keys(), ...servers.keys()])].filter(
+            (name) => mutations.has(name) || !isDeepStrictEqual(entries.get(name)?.config, servers.get(name)),
+          )
+        }).pipe(reconcileLock.withPermit)
+
+        // Handshakes and shutdowns hold only their server's lock, so unrelated mutations can progress.
+        yield* Effect.forEach(
+          names,
+          (name) =>
+            Effect.gen(function* () {
+              // A newer reload may have changed either side while this name waited for its lock.
+              const entry = entries.get(name)
+              const updated = state.get().servers.get(name)
+              if (isDeepStrictEqual(entry?.config, updated)) return
+              if (updated) return yield* replaceServer(name, updated)
+              if (entry) yield* removeServer(name, entry)
+            }).pipe(locks.withLock(name)),
+          { concurrency: "unbounded", discard: true },
+        )
       })
 
       // Bring a server online (or back to needs_auth) when its integration's credential changes, so an
@@ -1018,7 +1032,11 @@ export const layer = (options?: Options) =>
           },
           remove: (server) => editor.servers.delete(ServerName.make(server)),
         }),
-        notify: () => State.reconcile(root, fork, () => reconcileLock.withPermit(reconcile())),
+        notify: () => {
+          const names = new Set(requested)
+          requested.clear()
+          return State.reconcile(root, fork, () => reconcile(names))
+        },
       })
 
       return Service.of({
@@ -1039,6 +1057,7 @@ export const layer = (options?: Options) =>
         add: Effect.fn("MCP.add")(function* (server, config) {
           const name = ServerName.make(server)
           overrides.set(name, config)
+          requested.add(name)
           yield* state.reload()
         }),
         connect: Effect.fn("MCP.connect")(function* (server) {
@@ -1066,6 +1085,7 @@ export const layer = (options?: Options) =>
           const name = ServerName.make(server)
           yield* requireServer(name)
           overrides.set(name, false)
+          requested.add(name)
           yield* state.reload()
         }),
         attach: Effect.fn("MCP.attach")(function* (client, transport) {

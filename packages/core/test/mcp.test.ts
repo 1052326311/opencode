@@ -354,6 +354,24 @@ function resourceServer(
 
 const poolLayer = McpPool.layer.pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)))
 
+function gatedMcpServer(method: "initialize" | "tools/list") {
+  return Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const server = yield* resourceServer({
+      modern: method === "tools/list",
+      respond: async (request) => {
+        if (request.method !== "POST") return undefined
+        const body: unknown = await request.clone().json()
+        if (!isRecord(body) || body.method !== method) return undefined
+        await Effect.runPromise(Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))))
+        return undefined
+      },
+    })
+    return { ...server, entered: Deferred.await(entered), release: Deferred.succeed(release, undefined) }
+  })
+}
+
 function resourceMcpLayer(
   server: string | typeof ConfigMCP.Server.Type,
   onFormCreated?: (form: Form.Info) => Effect.Effect<void>,
@@ -2282,6 +2300,102 @@ test("reconciles only changed MCP server config", async () => {
   )
 })
 
+describe.each(["initialize", "tools/list"] as const)("concurrent MCP additions during %s", (method) => {
+  testEffect(Layer.empty).live("lets another server connect and serve tools before the blocked addition settles", () =>
+    Effect.gen(function* () {
+      const protocol = method === "initialize" ? "legacy" : "2026-07-28"
+      const slow = yield* gatedMcpServer(method)
+      const fast = yield* gatedMcpServer(method)
+      yield* Effect.gen(function* () {
+        const service = yield* Mcp.Service
+        const adding = yield* service
+          .add("slow", { type: "remote", url: slow.url, oauth: false, protocol })
+          .pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* slow.entered
+        const duplicate = yield* service
+          .add("slow", { type: "remote", url: slow.url, oauth: false, protocol })
+          .pipe(Effect.forkScoped({ startImmediately: true }))
+        const other = yield* service
+          .add("fast", { type: "remote", url: fast.url, oauth: false, protocol })
+          .pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* fast.entered.pipe(Effect.timeout("2 seconds"))
+        expect(adding.pollUnsafe()).toBeUndefined()
+        expect(duplicate.pollUnsafe()).toBeUndefined()
+        expect(other.pollUnsafe()).toBeUndefined()
+        yield* fast.release
+        yield* Fiber.join(other)
+        expect(adding.pollUnsafe()).toBeUndefined()
+        expect((yield* service.tools()).map((tool) => tool.server)).toEqual([Mcp.ServerName.make("fast")])
+        yield* service.callTool({ server: "fast", name: "echo", args: { text: "ready" } })
+        expect(fast.state.toolCalls).toHaveLength(1)
+        yield* slow.release
+        yield* Fiber.join(adding)
+        yield* Fiber.join(duplicate)
+        expect((yield* service.tools()).map((tool) => tool.server)).toEqual([
+          Mcp.ServerName.make("fast"),
+          Mcp.ServerName.make("slow"),
+        ])
+      }).pipe(
+        Effect.ensuring(Effect.all([slow.release, fast.release])),
+        Effect.provide(resourceMcpLayer({ type: "local", command: ["unused"], disabled: true })),
+      )
+    }),
+  )
+})
+
+describe.each(["replace", "remove"] as const)("MCP %s queued behind an addition", (operation) => {
+  testEffect(Layer.empty).live("serializes its name and reads the latest config after acquiring the lock", () =>
+    Effect.gen(function* () {
+      const first = yield* gatedMcpServer("initialize")
+      const next = yield* resourceServer()
+      const independent = yield* gatedMcpServer("initialize")
+      const accepted = yield* Deferred.make<void>()
+      yield* Effect.gen(function* () {
+        const service = yield* Mcp.Service
+        const adding = yield* service
+          .add("dynamic", { type: "remote", url: first.url, oauth: false, protocol: "legacy" })
+          .pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* first.entered
+        const replacing = yield* State.batch(
+          service
+            .add("dynamic", { type: "remote", url: next.url, oauth: false, protocol: "legacy" })
+            .pipe(Effect.andThen(Deferred.succeed(accepted, undefined))),
+        ).pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* Deferred.await(accepted)
+        const removing =
+          operation === "remove"
+            ? yield* service.remove("dynamic").pipe(Effect.forkScoped({ startImmediately: true }))
+            : undefined
+        // The unrelated handshake progresses while the same-name work is queued.
+        const other = yield* service
+          .add("other", { type: "remote", url: independent.url, oauth: false, protocol: "legacy" })
+          .pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* independent.entered.pipe(Effect.timeout("2 seconds"))
+        yield* independent.release
+        expect(next.state.initializations).toBe(0)
+        expect(replacing.pollUnsafe()).toBeUndefined()
+        yield* first.release
+        yield* Fiber.join(adding)
+        yield* Fiber.join(replacing)
+        if (removing) yield* Fiber.join(removing)
+        yield* Fiber.join(other)
+        yield* service.reload()
+        expect(next.state.initializations).toBe(operation === "remove" ? 0 : 1)
+        expect((yield* service.tools()).map((tool) => tool.server)).toEqual(
+          operation === "remove"
+            ? [Mcp.ServerName.make("other")]
+            : [Mcp.ServerName.make("dynamic"), Mcp.ServerName.make("other")],
+        )
+        yield* service.callTool({ server: operation === "remove" ? "other" : "dynamic", name: "echo" })
+        expect(operation === "remove" ? independent.state.toolCalls : next.state.toolCalls).toHaveLength(1)
+      }).pipe(
+        Effect.ensuring(Effect.all([first.release, independent.release])),
+        Effect.provide(resourceMcpLayer({ type: "local", command: ["unused"], disabled: true })),
+      )
+    }),
+  )
+})
+
 testEffect(Layer.empty).live("keeps MCP config snapshots stable during an in-flight replacement", () =>
   Effect.gen(function* () {
     const started = yield* Deferred.make<void>()
@@ -2392,6 +2506,11 @@ shutdownIt.effect("discards in-flight and queued MCP notifications after its lay
     yield* Deferred.await(entered)
     source.url = "https://example.com/second"
     const second = yield* service.reload().pipe(Effect.forkChild({ startImmediately: true }))
+    // A different name can finish while the next change to fixture waits for its lock.
+    expect((yield* service.servers()).find((server) => server.name === "queued")?.status).toEqual({
+      status: "disabled",
+    })
+    expect(second.pollUnsafe()).toBeUndefined()
 
     const shutdown = yield* State.shutdown(Scope.close(root, Exit.void)).pipe(
       Effect.forkChild({ startImmediately: true }),
@@ -2407,7 +2526,10 @@ shutdownIt.effect("discards in-flight and queued MCP notifications after its lay
     yield* Fiber.join(first)
     yield* Fiber.join(second)
     expect(observed).toEqual([])
-    expect((yield* service.servers()).map((server) => server.name)).toEqual([Mcp.ServerName.make("fixture")])
+    expect((yield* service.servers()).map((server) => server.name)).toEqual([
+      Mcp.ServerName.make("fixture"),
+      Mcp.ServerName.make("queued"),
+    ])
   }),
 )
 
