@@ -360,6 +360,16 @@ OpenCode probes every server for the 2026-07-28 revision by default and falls ba
 
 Probing an older local server adds a short-lived extra process and can wait up to the startup timeout when the server ignores unknown requests, so set `legacy` on servers you know predate the 2026-07-28 revision.
 
+### Strict older servers
+
+Setting `protocol` to `legacy` skips the probe but does not remove the client's elicitation capabilities. Some older Java SDKs reject these fields during `initialize` with an error like this.
+
+```text
+Unrecognized field "form" (class io.modelcontextprotocol.spec.McpSchema$ClientCapabilities$Elicitation)
+```
+
+Changing the protocol cannot fix this error because the server rejects the request before negotiation completes. Ask the server operator to update its SDK or accept the `form` and `url` capability fields. OpenCode currently has no per-server setting to omit them.
+
 ## Shared connections
 
 One OpenCode server can have many directories open, and each one connects to every MCP server on its own. Set `pool` to `true` to let directories with the same server settings share one connection and one tool list:
