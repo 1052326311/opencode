@@ -32,8 +32,8 @@ const legacyClientID = "1d89f9fdb23ee96d4e603201f6861dab6e143c5c3c00469a018a2d94
 const gitlabComHost = "gitlab.com"
 const oauthScope = "api"
 const callbackHost = "127.0.0.1"
-const callbackPort = 8080
-const redirectURI = `http://${callbackHost}:${callbackPort}/callback`
+// Also used by credentials saved before per-login callback ports were supported.
+const registeredRedirectURI = `http://${callbackHost}:8080/callback`
 
 const Token = Schema.Struct({
   access_token: Schema.NonEmptyString,
@@ -150,6 +150,8 @@ export const GitLabPlugin = define({
         refresh: (value) => {
           const instanceUrl = credentialInstanceUrl(value.metadata)
           const clientID = credentialClientID(value.metadata)
+          const redirectURI =
+            typeof value.metadata?.redirectURI === "string" ? value.metadata.redirectURI : registeredRedirectURI
           return singleFlight(
             `${instanceUrl}\0${value.refresh}`,
             exchange(
@@ -158,7 +160,7 @@ export const GitLabPlugin = define({
               clientID,
               { grant_type: "refresh_token", refresh_token: value.refresh, redirect_uri: redirectURI },
               describeRefreshFailure,
-            ).pipe(Effect.flatMap((tokens) => credential(instanceUrl, clientID, tokens))),
+            ).pipe(Effect.flatMap((tokens) => credential(instanceUrl, clientID, tokens, redirectURI))),
           )
         },
         // Revoking the refresh token also revokes the access tokens issued with it.
@@ -197,7 +199,7 @@ export const GitLabPlugin = define({
               return yield* Effect.fail(
                 new Error(
                   `The bundled GitLab OAuth application only exists on ${gitlabComHost}. To sign in to ${url.host},` +
-                    ` register an OAuth application there with redirect URI ${redirectURI} and the \`${oauthScope}\`` +
+                    ` register an OAuth application there with redirect URI ${registeredRedirectURI} and the \`${oauthScope}\`` +
                     ` scope (not marked "Confidential"), then set GITLAB_OAUTH_CLIENT_ID to its application ID.`,
                 ),
               )
@@ -206,12 +208,10 @@ export const GitLabPlugin = define({
 
             // `response` is the browser's pending callback request; a pasted redirect has none.
             const callback = yield* Deferred.make<{ code: string; response?: ServerResponse }, Error>()
-            yield* OauthLoopback.listenLoopback({
-              port: callbackPort,
+            const listener = yield* OauthLoopback.listenLoopback({
+              // GitLab accepts varying loopback ports (RFC 8252, section 7.3).
+              port: 0,
               host: callbackHost,
-              // GitLab matches redirect_uri exactly, so the port cannot be ephemeral.
-              inUse: (port) =>
-                `GitLab login needs local port ${port}, but it is already in use. Stop the process using that port and try again.`,
               closeConnections: true,
               handler: (request, response) => {
                 const url = new URL(request.url ?? "/", `http://${callbackHost}`)
@@ -237,6 +237,7 @@ export const GitLabPlugin = define({
                   response.writeHead(409).end("OAuth callback already received")
               },
             })
+            const redirectURI = `http://${callbackHost}:${listener.port}/callback`
 
             return {
               mode: "auto" as const,
@@ -263,9 +264,9 @@ export const GitLabPlugin = define({
                     redirect_uri: redirectURI,
                     code_verifier: verifier,
                   },
-                  describeGrantFailure,
+                  (detail, clientID) => describeGrantFailure(detail, clientID, redirectURI),
                 ).pipe(
-                  Effect.flatMap((tokens) => credential(instanceUrl, clientID, tokens)),
+                  Effect.flatMap((tokens) => credential(instanceUrl, clientID, tokens, redirectURI)),
                   Effect.tap(() => respond()),
                   Effect.tapError((error) => respond(error.message)),
                   // Bun's server.closeAllConnections() leaves an unanswered callback response pending.
@@ -400,13 +401,13 @@ function describeClient(clientID: string) {
 // GitLab returns one generic `invalid_grant` for a reused/expired code, a PKCE
 // verifier mismatch, a redirect-URI mismatch, and a missing client-secret alike.
 // Surface enough context to tell those apart without leaking the verifier/code.
-function describeGrantFailure(detail: string, clientID: string) {
+function describeGrantFailure(detail: string, clientID: string, redirectURI: string) {
   const custom = clientID !== bundledClientID
   const hints = [
     "the authorization code was already used, or came from an older login attempt. Codes are" +
       " single-use and bound to one PKCE verifier, so a stale browser tab or a reloaded callback" +
       " page fails here. Start a completely fresh login.",
-    `redirect_uri sent: ${redirectURI} — the application must register this exactly`,
+    `redirect_uri sent: ${redirectURI} — the application must register this loopback URI (its port may differ)`,
     describeClient(clientID),
   ]
   if (custom) {
@@ -453,7 +454,7 @@ function exchange(
   })
 }
 
-function credential(instanceUrl: string, clientID: string, tokens: typeof Token.Type) {
+function credential(instanceUrl: string, clientID: string, tokens: typeof Token.Type, redirectURI: string) {
   return Effect.map(Clock.currentTimeMillis, (now) =>
     Credential.OAuth.make({
       type: "oauth",
@@ -461,7 +462,7 @@ function credential(instanceUrl: string, clientID: string, tokens: typeof Token.
       access: tokens.access_token,
       refresh: tokens.refresh_token,
       expires: now + (tokens.expires_in ?? 7200) * 1000,
-      metadata: { instanceUrl, clientID },
+      metadata: { instanceUrl, clientID, redirectURI },
     }),
   )
 }
