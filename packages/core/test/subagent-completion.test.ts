@@ -1,9 +1,12 @@
 import { describe, expect } from "bun:test"
+import { Agent } from "@opencode/core/agent"
 import type { Job } from "@opencode/core/job"
+import { Model } from "@opencode/core/model"
+import { Provider } from "@opencode/core/provider"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
-import { Effect } from "effect"
+import { DateTime, Effect } from "effect"
 import { it } from "./lib/effect"
 
 const recovery = {
@@ -59,6 +62,68 @@ describe("SubagentCompletion", () => {
     }),
   )
 
+  it.effect("joins texts of several assistant messages with a blank line and returns NO_TEXT when empty", () =>
+    Effect.sync(() => {
+      const assistant = (id: string, ...texts: string[]) =>
+        SessionMessage.Assistant.make({
+          id: SessionMessage.ID.make(id),
+          type: "assistant",
+          agent: Agent.ID.make("build"),
+          model: { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") },
+          content: texts.map((text) => SessionMessage.AssistantText.make({ type: "text", text })),
+          time: { created: DateTime.makeUnsafe(0), completed: DateTime.makeUnsafe(1) },
+        })
+      expect(SubagentCompletion.texts([])).toBe(SubagentCompletion.NO_TEXT)
+      expect(SubagentCompletion.texts([assistant("msg_1", "First", "Same turn"), assistant("msg_2")])).toBe("First\n\nSame turn")
+      expect(SubagentCompletion.texts([assistant("msg_1", "First"), assistant("msg_2", "Second")])).toBe(
+        "First\n\nSecond",
+      )
+    }),
+  )
+
+  it.effect("hides a recorded outstanding snapshot when delivered with join enabled", () =>
+    Effect.gen(function* () {
+      const notificationID = SessionMessage.ID.create()
+      const sent: SyntheticInput[] = []
+      const sessions: SubagentCompletion.SyntheticSession = {
+        synthetic: (input) =>
+          Effect.sync(() => {
+            sent.push(input)
+            return input
+          }),
+      }
+      const jobs = {
+        completeBackground: () => Effect.void,
+      } satisfies Pick<Job.Interface, "completeBackground">
+      yield* SubagentCompletion.deliver(
+        sessions,
+        jobs,
+        {
+          status: "completed",
+          output: "Joined result",
+          notificationID,
+          recovery: {
+            ...recovery,
+            outstanding: [
+              { kind: "shell", sessionID: recovery.childSessionID, shellID: "shell_1", command: "bun test" },
+            ],
+          },
+        },
+        { join: true },
+      )
+      expect(sent).toHaveLength(1)
+      expect(sent[0]?.text).toBe(
+        [
+          '<background-result kind="subagent" sessionID="ses_deliver_child" state="completed" description="Deliver report">',
+          "Joined result",
+          "</background-result>",
+        ].join("\n"),
+      )
+      expect(sent[0]?.text).not.toContain("Background work still running:")
+      expect(sent[0]?.text).not.toContain('state="running"')
+    }),
+  )
+
   it.effect("labels a completed report with pending background work as running, only in the model text", () =>
     Effect.gen(function* () {
       const notificationID = SessionMessage.ID.create()
@@ -96,32 +161,34 @@ describe("SubagentCompletion", () => {
       expect(sent).toHaveLength(4)
       expect(sent[0]?.text).toBe(
         [
-          '<subagent sessionID="ses_deliver_child" state="running" description="Deliver report">',
+          '<background-result kind="subagent" sessionID="ses_deliver_child" state="running" description="Deliver report">',
           "All green",
           "",
           "Background work still running:",
           "- shell (shell_1): bun test",
-          "</subagent>",
+          "</background-result>",
         ].join("\n"),
       )
       expect(sent[0]?.metadata?.state).toBe("completed")
       expect(sent[3]?.text).toBe(
-        ['<subagent sessionID="ses_deliver_child" state="completed" description="Deliver report">', "All done", "</subagent>"].join(
-          "\n",
-        ),
+        [
+          '<background-result kind="subagent" sessionID="ses_deliver_child" state="completed" description="Deliver report">',
+          "All done",
+          "</background-result>",
+        ].join("\n"),
       )
       expect(sent[1]?.text).toBe(
         [
-          '<subagent sessionID="ses_deliver_child" state="error" description="Deliver report">',
+          '<background-result kind="subagent" sessionID="ses_deliver_child" state="error" description="Deliver report">',
           "boom",
-          "</subagent>",
+          "</background-result>",
         ].join("\n"),
       )
       expect(sent[2]?.text).toBe(
         [
-          '<subagent sessionID="ses_deliver_child" state="cancelled" description="Deliver report">',
+          '<background-result kind="subagent" sessionID="ses_deliver_child" state="cancelled" description="Deliver report">',
           "Subagent cancelled",
-          "</subagent>",
+          "</background-result>",
         ].join("\n"),
       )
       expect(completed).toEqual([notificationID])
@@ -151,16 +218,16 @@ describe("SubagentCompletion", () => {
 
       expect(sent[0]?.text).toBe(
         [
-          '<subagent sessionID="ses_deliver_child" state="cancelled" description="Deliver report">',
+          '<background-result kind="subagent" sessionID="ses_deliver_child" state="cancelled" description="Deliver report">',
           output,
-          "</subagent>",
+          "</background-result>",
         ].join("\n"),
       )
       expect(sent[1]?.text).toBe(
         [
-          '<subagent sessionID="ses_deliver_child" state="cancelled" description="Deliver report">',
+          '<background-result kind="subagent" sessionID="ses_deliver_child" state="cancelled" description="Deliver report">',
           "Cancel failed",
-          "</subagent>",
+          "</background-result>",
         ].join("\n"),
       )
     }),
