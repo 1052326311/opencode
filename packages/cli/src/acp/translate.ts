@@ -212,6 +212,10 @@ export function abandon(state: TurnState, ctx: TurnContext): Folded {
   }
 }
 
+export function textMessageID(messageID: string, ordinal: number) {
+  return ordinal === 0 ? messageID : `${messageID}:text:${ordinal}`
+}
+
 export function reasoningMessageID(messageID: string, ordinal: number) {
   return `${messageID}:reasoning:${ordinal}`
 }
@@ -325,7 +329,7 @@ function sessionEvent(state: TurnState, event: OpenCodeEvent, ctx: TurnContext, 
         state,
         outputs: send({
           sessionUpdate: "agent_message_chunk",
-          messageId: event.data.assistantMessageID,
+          messageId: textMessageID(event.data.assistantMessageID, event.data.ordinal),
           content: { type: "text", text: event.data.delta },
         }),
       }

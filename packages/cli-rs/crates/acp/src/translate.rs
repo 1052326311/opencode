@@ -476,7 +476,8 @@ fn session_event<'a>(
         }
         V2Event::SessionTextDelta(delta) => {
             let data = &delta.data;
-            Kind::AgentMessageChunk(chunk(Id::Message(data.assistant_message_id.as_str()), &data.delta)).into()
+            Kind::AgentMessageChunk(chunk(Id::Text(data.assistant_message_id.as_str(), data.ordinal), &data.delta))
+                .into()
         }
         V2Event::SessionReasoningDelta(delta) => {
             let data = &delta.data;

@@ -80,7 +80,7 @@ describe("acp prompt turns over the wire", () => {
         submitted.id,
         reasoningDelta(sessionID, "msg_assistant", "think-1"),
         reasoningDelta(sessionID, "msg_assistant", " continued"),
-        textDelta(sessionID, "msg_assistant", "hello", 1),
+        textDelta(sessionID, "msg_assistant", "hello", 0),
         reasoningDelta(sessionID, "msg_assistant", "think-2", 1),
         toolStarted(sessionID, "call_ok", "shell"),
         toolCalled(sessionID, "call_ok", { command: "printf done", workdir: "sub" }),
@@ -665,7 +665,12 @@ describe("acp prompt turns over the wire", () => {
     expect(await prompt).toMatchObject({ stopReason: "cancelled" })
 
     acp.server.send(...turn(sessionID, "msg_notice", textDelta(sessionID, "msg_wake", "after cancel")))
-    await acp.waitForUpdate(({ update }) => update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" && update.content.text === "after cancel")
+    await acp.waitForUpdate(
+      ({ update }) =>
+        update.sessionUpdate === "agent_message_chunk" &&
+        update.content.type === "text" &&
+        update.content.text === "after cancel",
+    )
   })
 
   test("$/cancel_request on the prompt request cancels the turn like session/cancel", async () => {

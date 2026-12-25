@@ -2,7 +2,19 @@ import { describe, expect, test } from "bun:test"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import path from "node:path"
 import { tmpdir } from "../fixture/tmpdir"
-import { assistantMessage, fileDiff, makeSession, startWire } from "./wire-fixture"
+import {
+  assistantMessage,
+  fileDiff,
+  makeSession,
+  reasoningDelta,
+  startSession,
+  startWire,
+  textDelta,
+  toolCalled,
+  toolStarted,
+  toolSucceeded,
+  turn,
+} from "./wire-fixture"
 
 describe("acp session replay over the wire", () => {
   test("replays user, text, reasoning, and tool messages in order on session/load", async () => {
@@ -75,6 +87,73 @@ describe("acp session replay over the wire", () => {
       ],
     })
   })
+})
+
+test("keeps text runs separate across tools with the same boundaries on load", async () => {
+  await using acp = await startSession({
+    onPrompt: ({ sessionID, id }) =>
+      turn(
+        sessionID,
+        id,
+        textDelta(sessionID, "msg_tools", "Checking "),
+        textDelta(sessionID, "msg_tools", "the file."),
+        toolStarted(sessionID, "call_read", "read"),
+        toolCalled(sessionID, "call_read", { path: "/workspace/file.ts" }),
+        toolSucceeded(sessionID, "call_read", {}, "file contents"),
+        reasoningDelta(sessionID, "msg_tools", "Ready."),
+        textDelta(sessionID, "msg_tools", "Found it.", 1),
+      ),
+  })
+  await acp.prompt(acp.sessionId, "check")
+  const streamed = acp.updates.flatMap(({ update }) => (update.sessionUpdate === "agent_message_chunk" ? [update] : []))
+  expect(streamed.map((update) => update.content)).toEqual([
+    { type: "text", text: "Checking " },
+    { type: "text", text: "the file." },
+    { type: "text", text: "Found it." },
+  ])
+  expect(streamed[0]!.messageId).toBe("msg_tools")
+  expect(streamed[1]!.messageId).toBe(streamed[0]!.messageId)
+  expect(streamed[2]!.messageId).not.toBe(streamed[0]!.messageId)
+
+  acp.server.messages.set(acp.sessionId, [
+    assistantMessage("msg_tools", {
+      content: [
+        { type: "text", text: "Checking the file." },
+        {
+          type: "tool",
+          id: "call_read",
+          name: "read",
+          time: { created: 1, completed: 2 },
+          state: {
+            status: "completed",
+            input: { path: "/workspace/file.ts" },
+            metadata: {},
+            content: [{ type: "text", text: "file contents" }],
+          },
+        },
+        { type: "reasoning", text: "Ready." },
+        { type: "text", text: "Found it." },
+      ],
+    }),
+  ])
+  const offset = acp.updates.length
+  await acp.request("session/load", { cwd: "/workspace", sessionId: acp.sessionId, mcpServers: [] })
+  const replayed = acp.updates
+    .slice(offset)
+    .filter(({ update }) => update.sessionUpdate !== "available_commands_update")
+  expect(replayed.map(({ update }) => update.sessionUpdate)).toEqual([
+    "agent_message_chunk",
+    "tool_call",
+    "tool_call_update",
+    "agent_thought_chunk",
+    "agent_message_chunk",
+  ])
+  const chunks = replayed.flatMap(({ update }) => (update.sessionUpdate === "agent_message_chunk" ? [update] : []))
+  expect(chunks.map((update) => update.messageId)).toEqual([streamed[0]!.messageId, streamed[2]!.messageId])
+  expect(chunks.map((update) => update.content)).toEqual([
+    { type: "text", text: "Checking the file." },
+    { type: "text", text: "Found it." },
+  ])
 })
 
 function replayFixtureMessages(edited: string): Array<typeof SessionMessage.Info.Encoded> {

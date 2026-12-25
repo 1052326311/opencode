@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 
-use crate::wire::{WireOptions, assert_matches, assistant_message, file_diff, make_session, start_wire};
+use crate::wire::{
+    WireOptions, assert_matches, assistant_message, events, file_diff, make_session, reasoning_delta, start_session,
+    start_wire, text_delta, tool_called, tool_started, tool_succeeded, turn,
+};
 
 fn messages(edited: &str) -> Vec<Value> {
     vec![
@@ -53,6 +56,91 @@ fn messages(edited: &str) -> Vec<Value> {
             ]),
         ),
     ]
+}
+
+#[tokio::test]
+async fn keeps_text_runs_separate_across_tools_with_the_same_boundaries_on_load() {
+    let acp = start_session(
+        WireOptions {
+            on_prompt: Some(events(|call| {
+                turn(
+                    &call.session_id,
+                    &call.id,
+                    vec![
+                        text_delta(&call.session_id, "msg_tools", "Checking ", 0),
+                        text_delta(&call.session_id, "msg_tools", "the file.", 0),
+                        tool_started(&call.session_id, "call_read", "read"),
+                        tool_called(&call.session_id, "call_read", json!({ "path": "/workspace/file.ts" })),
+                        tool_succeeded(&call.session_id, "call_read", json!({}), "file contents"),
+                        reasoning_delta(&call.session_id, "msg_tools", "Ready.", 0),
+                        text_delta(&call.session_id, "msg_tools", "Found it.", 1),
+                    ],
+                )
+            })),
+            ..WireOptions::default()
+        },
+        json!({}),
+    )
+    .await;
+    acp.prompt(&acp.session_id, "check").await.unwrap();
+    let streamed: Vec<Value> = acp
+        .updates()
+        .into_iter()
+        .filter(|item| item["update"]["sessionUpdate"] == "agent_message_chunk")
+        .map(|item| item["update"].clone())
+        .collect();
+    assert_eq!(
+        streamed.iter().map(|update| update["content"]["text"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["Checking ", "the file.", "Found it."]
+    );
+    assert_eq!(streamed[0]["messageId"], "msg_tools");
+    assert_eq!(streamed[1]["messageId"], streamed[0]["messageId"]);
+    assert_ne!(streamed[2]["messageId"], streamed[0]["messageId"]);
+    {
+        let mut state = acp.server.state();
+        state.messages.insert(
+            acp.session_id.clone(),
+            vec![assistant_message(
+                "msg_tools",
+                json!([
+                    { "type": "text", "text": "Checking the file." },
+                    {
+                        "type": "tool", "id": "call_read", "name": "read",
+                        "time": { "created": 1, "completed": 2 },
+                        "state": { "status": "completed", "input": { "path": "/workspace/file.ts" },
+                            "metadata": {}, "content": [{ "type": "text", "text": "file contents" }] },
+                    },
+                    { "type": "reasoning", "text": "Ready." },
+                    { "type": "text", "text": "Found it." },
+                ]),
+            )],
+        );
+    }
+    let offset = acp.updates().len();
+    acp.request("session/load", json!({ "cwd": "/workspace", "sessionId": acp.session_id, "mcpServers": [] }))
+        .await
+        .unwrap();
+    let replayed: Vec<Value> = acp
+        .updates()
+        .into_iter()
+        .skip(offset)
+        .filter(|item| item["update"]["sessionUpdate"] != "available_commands_update")
+        .map(|item| item["update"].clone())
+        .collect();
+    assert_eq!(
+        replayed.iter().map(|update| update["sessionUpdate"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["agent_message_chunk", "tool_call", "tool_call_update", "agent_thought_chunk", "agent_message_chunk"]
+    );
+    let chunks: Vec<&Value> =
+        replayed.iter().filter(|update| update["sessionUpdate"] == "agent_message_chunk").collect();
+    assert_eq!(
+        chunks.iter().map(|update| &update["messageId"]).collect::<Vec<_>>(),
+        [&streamed[0]["messageId"], &streamed[2]["messageId"]]
+    );
+    assert_eq!(
+        chunks.iter().map(|update| update["content"]["text"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["Checking the file.", "Found it."]
+    );
 }
 
 #[tokio::test]

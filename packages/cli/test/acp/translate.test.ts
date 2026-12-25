@@ -96,7 +96,7 @@ const rows: Row[] = [
     name: "streams text and reasoning with one message ID per reasoning ordinal",
     events: live(
       reasoningDelta(root, "msg_a", "think"),
-      textDelta(root, "msg_a", "answer", 1),
+      textDelta(root, "msg_a", "answer", 0),
       reasoningDelta(root, "msg_a", "more", 1),
     ),
     expected: {
